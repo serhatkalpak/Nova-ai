@@ -1,0 +1,91 @@
+name: novax-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+concurrency:
+  group: novax-ipa-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+    env:
+      TEAM_ID: ""   # project.yml içindeki ${TEAM_ID} boş kalsın (imzasız derleme)
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Xcode sürümünü seç
+        run: |
+          XC=$(ls -d /Applications/Xcode_16*.app 2>/dev/null | sort -V | tail -1)
+          if [ -n "$XC" ]; then sudo xcode-select -s "$XC"; fi
+          xcodebuild -version
+
+      - name: XcodeGen kur
+        run: brew install xcodegen
+
+      - name: Proje klasörünü bul (kök veya zip)
+        run: |
+          set -e
+          if [ -f project.yml ]; then
+            DIR="$GITHUB_WORKSPACE"
+          elif [ -f novax-ai.zip ]; then
+            mkdir -p "$RUNNER_TEMP/extracted"
+            unzip -q -o novax-ai.zip -d "$RUNNER_TEMP/extracted"
+            P=$(find "$RUNNER_TEMP/extracted" -name project.yml -not -path '*/__MACOSX/*' -print -quit)
+            [ -n "$P" ] || { echo "::error::Zip içinde project.yml yok"; exit 1; }
+            DIR=$(dirname "$P")
+          else
+            echo "::error::Ne project.yml ne de novax-ai.zip repo kökünde var. Mevcut dosyalar:"
+            ls -la
+            exit 1
+          fi
+          echo "PROJECT_DIR=$DIR" >> "$GITHUB_ENV"
+          echo "Proje: $DIR"
+
+      - name: Xcode projesini üret
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: xcodegen generate --spec project.yml
+
+      - name: Archive (imzasız)
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          set +e
+          xcodebuild -project NovaxAI.xcodeproj -scheme NovaxAI \
+            -configuration Release -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            -archivePath "$RUNNER_TEMP/NovaxAI.xcarchive" \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            archive > "$RUNNER_TEMP/build.log" 2>&1
+          CODE=$?
+          grep -E ': error: ' "$RUNNER_TEMP/build.log" | sort -u | head -30 | sed -E 's#^.*/(Sources/[^:]+):([0-9]+):([0-9]+): error: (.*)$#::error file=\1,line=\2,col=\3::\4#'
+          tail -n 30 "$RUNNER_TEMP/build.log"
+          exit $CODE
+
+      - name: IPA paketle
+        run: |
+          set -e
+          APP=$(find "$RUNNER_TEMP/NovaxAI.xcarchive/Products/Applications" -maxdepth 1 -name '*.app' -print -quit)
+          [ -n "$APP" ] || { echo "::error::Archive içinde .app yok"; exit 1; }
+          mkdir -p "$RUNNER_TEMP/IPA/Payload"
+          cp -R "$APP" "$RUNNER_TEMP/IPA/Payload/"
+          (cd "$RUNNER_TEMP/IPA" && zip -qr "$GITHUB_WORKSPACE/NovaxAI-Unsigned.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/NovaxAI-Unsigned.ipa"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: NovaxAI-iOS-IPA
+          path: NovaxAI-Unsigned.ipa
+          if-no-files-found: error
+          retention-days: 7
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: NovaxAI-Build-Logs
+          path: ${{ runner.temp }}/build.log
+          if-no-files-found: ignore
+          retention-days: 7
